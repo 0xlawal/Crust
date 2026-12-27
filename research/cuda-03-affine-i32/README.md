@@ -38,6 +38,8 @@ No allocation, no atomics, no I/O. `main()` never launches the kernel
 | `affine_i32.ptx` / `.ll` / `.opt.ll` | the pipeline outputs being proven (2067 / 6135 / 4386 bytes) |
 | `manifest.json` | machine-readable pins: revision, toolchain, flags, hashes, arch, comparison verdict |
 | `verify-artifact.ps1` | self-contained verifier (git + PowerShell only), exit 0 = PASS |
+| `RUNNER.md` | **openly documented compatible runner**: provisioning, pins, steps |
+| `reproduce.ps1` | automated runner: two clean builds + raw byte comparison + verifier |
 | `PROVENANCE.md` | full report: pins table, two-build method, controls, limitations, AI disclosure |
 | `evidence/` | raw records: env pins, both build logs + source hashes, byte comparison, 8 control transcripts, repo-gate outputs |
 
@@ -68,11 +70,32 @@ The verifier binds four claims: pinned revision in git history, source-tree
 SHA-256, artifact SHA-256s, and the PTX `.target`/`.version`/`mad` line.
 `evidence/controls/` shows it rejecting each mutation.
 
+## Runner — reproduce it on your own host
+
+`RUNNER.md` is the openly documented compatible runner: SHA-256-pinned
+provisioning (CUDA 13.3.1 redist, LLVM 23.1.6, libffi 3.8.2 — the same recipe
+as `.github/workflows/windows.yml`), the exact environment, and the toolchain
+install. `reproduce.ps1` automates it:
+
+```powershell
+# package placed at cuda-oxide/crates/rustc-codegen-cuda/examples/affine_i32
+powershell -File reproduce.ps1 -DepsRoot C:\cuda-oxide-ci-deps
+# exit 0 = PASS (two clean builds, byte-identical, hashes match manifest,
+#               verify-artifact.ps1 VERDICT: PASS)
+```
+
+**Status:** no third-party independent reproduction has been performed yet.
+The submitted evidence is two clean builds on one host; this runner exists so
+a second party can reproduce it. Until someone runs it and reports results, no
+claim of independent reproducibility is made.
+
 ## Limitations
 
 - No kernel execution (no NVIDIA device on this host).
 - Single host: Windows 11 x86_64 only; determinism claim is scoped to the
   pinned revision + pinned toolchain + pinned flags in `manifest.json`.
+- No independent third-party reproduction yet (enabled by `RUNNER.md` /
+  `reproduce.ps1`).
 - `ptxas`/cubin not produced (pipeline stops at PTX/LL by design).
 
 ## Reproducibility & pins
