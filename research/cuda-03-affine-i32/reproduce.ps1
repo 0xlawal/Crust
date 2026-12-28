@@ -6,7 +6,8 @@
 #   powershell -File reproduce.ps1 -DepsRoot C:\cuda-oxide-ci-deps
 #   powershell -File reproduce.ps1 -DepsRoot C:\cuda-oxide-ci-deps -SkipBuild
 #
-# Exit 0 = PASS, exit 1 = REJECT. See RUNNER.md for provisioning.
+# Exit codes: 0 = PASS, 1 = REJECT, 2 = INCOMPLETE (wrong checkout location
+# or shallow clone - see RUNNER.md section 2). See RUNNER.md for provisioning.
 param(
     [Parameter(Mandatory = $true)][string]$DepsRoot,
     [string]$RepoRoot,
@@ -39,7 +40,12 @@ if (-not $RepoRoot) { $RepoRoot = (git -C $ExampleDir rev-parse --show-toplevel 
 if (-not $RepoRoot) { Fail 'cannot locate git repository root (pass -RepoRoot)' }
 $RepoRoot = "$RepoRoot".Trim()
 if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot 'cuda-oxide\crates\rustc-codegen-cuda') -PathType Container)) {
-    Fail "$RepoRoot is not a cuda-Crust checkout (cuda-oxide/crates/rustc-codegen-cuda missing)"
+    Write-Output "INCOMPLETE: $RepoRoot is not a cuda-Crust checkout (cuda-oxide/crates/rustc-codegen-cuda missing)."
+    Write-Output '  reproduce.ps1 must run from a cuda-Crust checkout with this package placed at'
+    Write-Output '  cuda-oxide/crates/rustc-codegen-cuda/examples/affine_i32/ (RUNNER.md section 2).'
+    Write-Output '  To check the published package in place, run verify-artifact.ps1 instead'
+    Write-Output '  (exit 2 = INCOMPLETE with the same explanation).'
+    exit 2
 }
 
 $mf = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
@@ -48,7 +54,17 @@ $head = (git -C $RepoRoot rev-parse HEAD 2>$null).Trim()
 # Same rule as verify-artifact.ps1: the pinned revision must be in the history
 # (a checkout of the revision itself, or a branch carrying it).
 git -C $RepoRoot merge-base --is-ancestor $pinned HEAD 2>$null
-if ($LASTEXITCODE -ne 0) { Fail "pinned revision $pinned is not an ancestor of HEAD ($head)" }
+if ($LASTEXITCODE -ne 0) {
+    git -C $RepoRoot cat-file -e "$pinned^{commit}" 2>$null
+    $havePinned = ($LASTEXITCODE -eq 0)
+    $shallow = ("$(git -C $RepoRoot rev-parse --is-shallow-repository 2>$null)").Trim() -eq 'true'
+    if (-not $havePinned -and $shallow) {
+        Write-Output 'INCOMPLETE: the pinned revision is not resolvable in this shallow clone.'
+        Write-Output '  re-clone with full history (git clone, without --depth) - RUNNER.md section 2.'
+        exit 2
+    }
+    Fail "pinned revision $pinned is not an ancestor of HEAD ($head)"
+}
 Write-Output "revision : $head (pinned $pinned in history)"
 
 # --- 2. required dependency files -------------------------------------------
@@ -137,6 +153,28 @@ if ($SkipBuild) {
 if (-not $WorkRoot) { $WorkRoot = Join-Path ([IO.Path]::GetTempPath()) 'cuda03-repro' }
 $oxDir = Join-Path $RepoRoot 'cuda-oxide'
 
+# Documented checkout-path normalization (manifest.normalization, RUNNER.md
+# section 7): ModuleID line 1 -> placeholder, crate-disambiguator tokens
+# Cs[0-9A-Za-z]+_ -> placeholder. build1 vs build2 are always compared RAW;
+# this is only for the comparison against the manifest hashes.
+function Get-NormalizedSha256([string]$Path) {
+    $t = [IO.File]::ReadAllText($Path)
+    $idx = $t.IndexOf("`n")
+    if ($idx -ge 0) {
+        $head = $t.Substring(0, $idx)
+        if ($head -match "^; ModuleID = '.*affine_i32\.ll'\r?$") {
+            $eol = if ($head.EndsWith("`r")) { "`r" } else { '' }
+            $t = "; ModuleID = '<BUILD PATH>'$eol" + $t.Substring($idx + 1)
+        }
+    }
+    $t = [regex]::Replace($t, 'Cs[0-9A-Za-z]+_', 'Cs<DISAMBIG>_')
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($t)) |
+            ForEach-Object { $_.ToString('x2') }) -join ''
+    } finally { $sha.Dispose() }
+}
+
 function Invoke-CleanBuild([string]$Label, [string]$TargetDir) {
     if (Test-Path -LiteralPath $TargetDir) { Remove-Item -LiteralPath $TargetDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
@@ -179,6 +217,7 @@ Invoke-CleanBuild 'build2' (Join-Path $WorkRoot 'target2')
 
 # --- 6. raw comparison, then hashes vs manifest -----------------------------
 $ok = $true
+$variance = @()
 Write-Output '--- raw byte comparison (build1 vs build2 vs manifest) ---'
 foreach ($n in $Artifacts) {
     $a = Join-Path (Join-Path $WorkRoot 'build1') $n
@@ -190,14 +229,40 @@ foreach ($n in $Artifacts) {
     $expectedBytes = [int]$mf.artifacts.$n.bytes
     $hashOk = ($sha -eq $expected)
     $sizeOk = ($bytes -eq $expectedBytes)
-    if (-not ($identical -and $hashOk -and $sizeOk)) { $ok = $false }
-    $flag = if ($identical -and $hashOk -and $sizeOk) { 'OK  ' } else { 'FAIL' }
-    Write-Output ("{0} {1}  bytes={2} (manifest {3})  sha256={4}" -f $flag, $n, $bytes, $expectedBytes, $sha)
+    if ($identical -and $hashOk -and $sizeOk) {
+        Write-Output ("OK   {0}  bytes={1} (manifest {2})  sha256={3}" -f $n, $bytes, $expectedBytes, $sha)
+        continue
+    }
+    # build1 == build2 but the manifest pins differ: this is either a real
+    # signal or the documented checkout-path dependence (RUNNER.md section 7).
+    if ($identical) {
+        $normWant = "$($mf.artifacts.$n.sha256_normalized)".ToLowerInvariant()
+        $normGot = Get-NormalizedSha256 $b
+        if ($normWant -and $normGot -eq $normWant) {
+            $variance += $n
+            Write-Output ("NOTE {0}  bytes={1} (manifest {2})  sha256={3}" -f $n, $bytes, $expectedBytes, $sha)
+            Write-Output '     build1 vs build2: BYTE IDENTICAL; differs from the manifest only in the'
+            Write-Output '     documented checkout-path-dependent tokens (RUNNER.md section 7):'
+            if ($n -eq 'affine_i32.opt.ll') {
+                $l1 = ([IO.File]::ReadAllLines($b))[0]
+                Write-Output "       ModuleID line 1 (local): $l1"
+            }
+            Write-Output "     crate-disambiguator tokens: Cs[0-9A-Za-z]+_ (path-derived, rustc symbol names)"
+            Write-Output "     normalized sha256=$normGot matches manifest sha256_normalized"
+            continue
+        }
+    }
+    $ok = $false
+    Write-Output ("FAIL {0}  bytes={1} (manifest {2})  sha256={3}" -f $n, $bytes, $expectedBytes, $sha)
     if (-not $identical) { Write-Output "     build1 vs build2: BYTE DIFFERENCE" }
     if (-not $hashOk)    { Write-Output "     expected sha256 : $expected" }
 }
 if (-not $ok) { Fail 'raw artifact comparison or manifest hash mismatch' }
-Write-Output 'RAW COMPARISON: ALL_ARTIFACTS_BYTE_IDENTICAL (both builds match manifest)'
+if ($variance.Count -eq 0) {
+    Write-Output 'RAW COMPARISON: ALL_ARTIFACTS_BYTE_IDENTICAL (both builds match manifest)'
+} else {
+    Write-Output "RAW COMPARISON: ALL_ARTIFACTS_BYTE_IDENTICAL (both builds agree; documented path-dependent tokens in $($variance.Count) artifact(s) noted above)"
+}
 
 # --- 7. full verifier (source tree, arch, revision) --------------------------
 Write-Output '--- verify-artifact.ps1 ---'

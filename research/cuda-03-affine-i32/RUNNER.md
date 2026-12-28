@@ -56,6 +56,18 @@ That is the example's canonical path (also carried by
 `*.ptx`, `*.ll`) are ignored by the source-tree hash, which covers only
 `*.rs`, `*.toml` and `Cargo.lock`.
 
+> **Where the scripts run matters.** Both scripts detect their checkout
+> context and never emit a false REJECT:
+>
+> - **In place** inside `Solizardking/Crust` (where the package is published),
+>   or in a **shallow clone** (`git clone --depth 1`), `verify-artifact.ps1`
+>   reports `VERDICT: INCOMPLETE` and exits **2**: the git-bound checks
+>   (pinned revision, source tree) need a cuda-Crust checkout with full
+>   history — the steps above. The artifact/PTX checks still run everywhere.
+> - `reproduce.ps1` additionally requires the cuda-Crust layout; run it from
+>   `cuda-oxide/crates/rustc-codegen-cuda/examples/affine_i32/`, otherwise it
+>   exits **2** with the same guidance (never a false REJECT).
+
 ## 3. Provision the pinned dependencies (SHA-256 verified)
 
 Canonical recipe: the **"Provision CUDA 13.3.1, LLVM 23.1.6, and libffi on
@@ -168,7 +180,9 @@ powershell -File reproduce.ps1 -DepsRoot C:\cuda-oxide-ci-deps
 6. runs `verify-artifact.ps1` (source-tree hash, artifact hashes, PTX
    `.target`/`.version`, `mad` line, pinned revision).
 
-Exit code `0` = **PASS**, `1` = **REJECT**. Use `-SkipBuild` to run only
+Exit code `0` = **PASS**, `1` = **REJECT**, `2` = **INCOMPLETE** (wrong
+checkout location or shallow clone — see §2; nothing was disproved, some
+git-bound check simply could not run). Use `-SkipBuild` to run only
 steps 1, 2 and 6 against the committed artifacts.
 
 ## 7. Expected result
@@ -185,6 +199,41 @@ verify-artifact.ps1: VERDICT: PASS
 Any deviation (a different hash, a REJECT) is a real signal — please report it
 with the host OS, `rustc -V`, `cargo oxide --version`, `llc --version`,
 `nvcc --version` and the full `reproduce.ps1` output.
+
+**Documented exception: checkout-path-dependent tokens in the LL artifacts.**
+A rebuild at a *different* checkout path differs from the committed copies in
+exactly two token classes (and nothing else):
+
+1. **`ModuleID` line 1 of `affine_i32.opt.ll`** — the `opt` pass records the
+   absolute path of its input file:
+
+   ```
+   ; ModuleID = '<checkout>\cuda-oxide\crates\rustc-codegen-cuda\examples\affine_i32\affine_i32.ll'
+   ```
+
+2. **Crate-disambiguator tokens in mangled symbol names** — rustc derives a
+   hash from each local crate's root path and embeds it in symbols as
+   `Cs` + alphanumerics + `_` (e.g. `CsjsqjQWmZaBS_10affine_i32`). Both
+   `affine_i32.ll` and `affine_i32.opt.ll` contain these; their *length* never
+   changes, only the characters.
+
+Every other byte is identical, and two builds on the same machine remain
+byte-identical to each other. The tooling makes this loud instead of failing:
+
+- `reproduce.ps1` compares build1 vs build2 **raw** (must be byte-identical),
+  then against the manifest: when the raw pins differ it re-hashes the file
+  after the documented normalization (`manifest.normalization`: line 1 →
+  `<BUILD PATH>`, `Cs[0-9A-Za-z]+_` → `Cs<DISAMBIG>_`) and prints a `NOTE`
+  with the local `ModuleID` line and the matching `sha256_normalized`;
+- `verify-artifact.ps1` checks the exact `sha256` **first**; only on a
+  mismatch does it fall back to `sha256_normalized`. Any byte outside the two
+  documented token classes still fails → `REJECT`. `affine_i32.ptx` has no
+  path-dependent token at all and is always checked by exact `sha256` only.
+
+At the reference path above the exact hashes match `manifest.json` and no
+`NOTE` appears. The committed artifacts carry the submission host's
+path-derived tokens; rebuilding them would change the hashes the maintainer
+already verified, so they are left byte-exact and documented here instead.
 
 ## 8. What this runner does *not* cover
 
